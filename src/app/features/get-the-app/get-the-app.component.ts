@@ -57,7 +57,11 @@ export class GetTheAppComponent implements OnInit {
     this.product = GET_THE_APP_PRODUCTS[key];
     this.faqs = getTheAppFaqs( this.product );
     this.state$ = this.writeAccess.state( key );
-    this.seo.page( {
+    // Moves gets search-tuned copy (brand name + free tier + price up front for CTR).
+    this.seo.page( key === 'moves' ? {
+      title: `${this.product.appName} Pricing & Plans — Free to Browse, ${this.product.monthlyPrice}/mo`,
+      description: `Compare ${this.product.appName} plans: browse free in any browser, or subscribe for ${this.product.monthlyPrice}/mo to create and schedule Moves on the web and iPhone. One subscription covers both.`,
+    } : {
       title: `Pricing — ${this.product.shortName} | 16Ahead`,
       description: `Browse ${this.product.shortName} free in any browser. Subscribe for ${this.product.monthlyPrice} a month to create and edit, here or in the ${this.product.appName} app. One subscription works in both.`,
     } );

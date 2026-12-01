@@ -8,8 +8,41 @@ import {
   User,
 } from 'firebase/auth';
 import { doc, getDoc, getFirestore } from 'firebase/firestore';
-import { Observable, shareReplay, switchMap, of, tap } from 'rxjs';
+import { Observable, map, shareReplay, switchMap, of, tap } from 'rxjs';
 import { hostedLoginUrl } from '@taliferro/ui/platform/hosted-login.model';
+import { environment } from '../../environments/environment';
+
+/**
+ * The workspace id lookup must never hang a page (daily check, 2026-12-01: Outreach /maya-settings and
+ * Marketing /marketing-employee sat on "Loading..." on iPhone). The browser's Firestore read of users/{uid}
+ * gets 4 seconds; if it stalls or fails, the server answers from the same record (GET /api/account/workspace).
+ */
+export async function workspaceIdWithFallback (
+  uid: string,
+  readFirestore: () => Promise<string>,
+  idToken: () => Promise<string | undefined>,
+  backendURL: string,
+): Promise<{ tenantId: string; sure: boolean }> {
+  try {
+    const tenantId = await Promise.race( [
+      readFirestore(),
+      new Promise<never>( ( _resolve, reject ) => setTimeout( () => reject( new Error( 'firestore_timeout' ) ), 4000 ) ),
+    ] );
+    return { tenantId: tenantId || uid, sure: true };
+  } catch { /* stalled or failed: ask the server */ }
+  try {
+    const token = await idToken();
+    if ( token ) {
+      const res = await fetch( `${ backendURL }/account/workspace`, { headers: { Authorization: `Bearer ${ token }` } } );
+      const json = await res.json().catch( () => null );
+      const tenantId = String( json?.data?.tenantId || '' ).trim();
+      if ( res.ok && tenantId ) return { tenantId, sure: true };
+    }
+  } catch { /* fall through */ }
+  // Neither answered: the uid lets an owner work; not cached, so the next page load tries again.
+  return { tenantId: uid, sure: false };
+}
+
 
 /**
  * Auth service for the standalone Moves app - line-for-line pattern from
@@ -109,8 +142,10 @@ export class MovesAuthService {
 
     if ( !this.tenantId$ ) {
       this.tenantId$ = this.getUserId().pipe(
-        switchMap( ( uid ) => ( uid ? this.resolveTenantId( uid ) : of( '' ) ) ),
-        tap( ( tenantId ) => this.cacheTenantId( tenantId ) ),
+        switchMap( ( uid ) => ( uid ? this.resolveTenantIdChecked( uid ) : of( { tenantId: '', sure: true } ) ) ),
+        // An unsure answer (neither Firestore nor the server replied) is used but never cached.
+        tap( ( { tenantId, sure } ) => { if ( sure ) this.cacheTenantId( tenantId ); } ),
+        map( ( { tenantId } ) => tenantId ),
         shareReplay( { bufferSize: 1, refCount: false } ),
       );
     }
@@ -284,8 +319,19 @@ export class MovesAuthService {
    * TODD's own AuthService.resolveAssignedTenantId - not a guess.
    */
   async resolveTenantId ( uid: string ): Promise<string> {
-    const snap = await getDoc( doc( getFirestore(), 'users', uid ) );
-    const companyId = String( ( snap.data() as any )?.companyId || '' ).trim();
-    return companyId || uid;
+    return ( await this.resolveTenantIdChecked( uid ) ).tenantId;
+  }
+
+  /** The workspace id plus whether it came from a real answer (Firestore or the server); never hangs. */
+  async resolveTenantIdChecked ( uid: string ): Promise<{ tenantId: string; sure: boolean }> {
+    return workspaceIdWithFallback(
+      uid,
+      async () => {
+        const snap = await getDoc( doc( getFirestore(), 'users', uid ) );
+        return String( ( snap.data() as any )?.companyId || '' ).trim();
+      },
+      async () => this.auth.currentUser?.getIdToken(),
+      environment.backendURL,
+    );
   }
 }
